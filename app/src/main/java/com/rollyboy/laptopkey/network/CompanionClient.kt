@@ -4,14 +4,14 @@ import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
+import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.URL
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -46,6 +46,44 @@ object CompanionClient {
     private var udpSocket: DatagramSocket? = null
     private var cachedHost: String = ""
     private var cachedAddress: InetAddress? = null
+    private var cachedLocalBind: InetAddress? = null
+
+    /**
+     * Finds the local IPv4 address on Wi-Fi or Phone Hotspot whose subnet matches [targetIp].
+     * Prevents Android from routing Hotspot/LAN traffic over 5G/LTE cellular interfaces.
+     */
+    fun findMatchingLocalAddress(targetIp: String): InetAddress? {
+        val targetAddr = runCatching { InetAddress.getByName(targetIp.trim()) as? Inet4Address }.getOrNull()
+            ?: return null
+        val targetInt = ByteBuffer.wrap(targetAddr.address).int
+
+        val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList() }.getOrNull()
+            ?: return null
+
+        var prefix24Fallback: InetAddress? = null
+
+        for (iface in interfaces) {
+            if (!iface.isUp || iface.isLoopback) continue
+            val name = iface.name.lowercase()
+            // Skip cellular interfaces
+            if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp")) continue
+
+            for (ia in iface.interfaceAddresses) {
+                val addr = ia.address as? Inet4Address ?: continue
+                val localInt = ByteBuffer.wrap(addr.address).int
+                val prefixLen = ia.networkPrefixLength.toInt().coerceIn(8, 30)
+                val mask = (-1) shl (32 - prefixLen)
+                if ((localInt and mask) == (targetInt and mask)) {
+                    return addr
+                }
+                val mask24 = -0x100
+                if (prefix24Fallback == null && (localInt and mask24) == (targetInt and mask24)) {
+                    prefix24Fallback = addr
+                }
+            }
+        }
+        return prefix24Fallback
+    }
 
     suspend fun fetchStatus(
         ip: String,
@@ -187,17 +225,21 @@ object CompanionClient {
     ) {
         runCatching {
             val trimmedIp = ip.trim()
-            val addr = if (cachedHost == trimmedIp && cachedAddress != null) {
-                cachedAddress!!
-            } else {
-                InetAddress.getByName(trimmedIp).also {
-                    cachedHost = trimmedIp
-                    cachedAddress = it
+            val localBind = findMatchingLocalAddress(trimmedIp)
+            if (cachedHost != trimmedIp || cachedAddress == null || cachedLocalBind != localBind) {
+                cachedHost = trimmedIp
+                cachedAddress = InetAddress.getByName(trimmedIp)
+                cachedLocalBind = localBind
+                runCatching { udpSocket?.close() }
+                udpSocket = if (localBind != null) {
+                    DatagramSocket(InetSocketAddress(localBind, 0))
+                } else {
+                    DatagramSocket()
                 }
             }
             val sock = udpSocket ?: DatagramSocket().also { udpSocket = it }
             val bytes = encryptEnvelope(payload.toString(), secret).toString().toByteArray(Charsets.UTF_8)
-            val packet = DatagramPacket(bytes, bytes.size, addr, port)
+            val packet = DatagramPacket(bytes, bytes.size, cachedAddress, port)
             sock.send(packet)
         }
     }
@@ -238,31 +280,78 @@ object CompanionClient {
         secret: String,
         payload: JSONObject
     ): RawResult {
+        val trimmedIp = ip.trim()
+        val bodyBytes = encryptEnvelope(payload.toString(), secret).toString().toByteArray(Charsets.UTF_8)
+        val localBind = findMatchingLocalAddress(trimmedIp)
+
+        // Try bound to matching Wi-Fi/Hotspot local interface first; fallback to default route if needed
+        val primary = executeHttpOverSocket(trimmedIp, port, bodyBytes, localBind, secret)
+        if (primary is RawResult.Success || localBind == null) return primary
+
+        return executeHttpOverSocket(trimmedIp, port, bodyBytes, null, secret)
+    }
+
+    private fun executeHttpOverSocket(
+        host: String,
+        port: Int,
+        bodyBytes: ByteArray,
+        localBind: InetAddress?,
+        secret: String
+    ): RawResult {
         return runCatching {
-            val envelope = encryptEnvelope(payload.toString(), secret)
-            val url = URL("http://${ip.trim()}:$port/api/command")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            }
-            try {
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                    writer.write(envelope.toString())
-                    writer.flush()
+            Socket().use { socket ->
+                if (localBind != null) {
+                    socket.bind(InetSocketAddress(localBind, 0))
                 }
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val body = stream?.let {
-                    BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
-                } ?: ""
+                socket.soTimeout = READ_TIMEOUT_MS
+                socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+
+                val headers = buildString {
+                    append("POST /api/command HTTP/1.1\r\n")
+                    append("Host: $host:$port\r\n")
+                    append("Content-Type: application/json; charset=utf-8\r\n")
+                    append("Content-Length: ${bodyBytes.size}\r\n")
+                    append("Connection: close\r\n\r\n")
+                }.toByteArray(Charsets.US_ASCII)
+
+                val out = socket.getOutputStream()
+                out.write(headers)
+                out.write(bodyBytes)
+                out.flush()
+
+                val input = socket.getInputStream()
+                val buffer = ByteArrayOutputStream()
+                val chunk = ByteArray(4096)
+                while (true) {
+                    val n = input.read(chunk)
+                    if (n <= 0) break
+                    buffer.write(chunk, 0, n)
+                }
+
+                val rawResponse = buffer.toString(Charsets.UTF_8.name())
+                val sepIdx = rawResponse.indexOf("\r\n\r\n")
+                val headerPart: String
+                val body: String
+                if (sepIdx >= 0) {
+                    headerPart = rawResponse.substring(0, sepIdx)
+                    body = rawResponse.substring(sepIdx + 4).trim()
+                } else {
+                    val lfIdx = rawResponse.indexOf("\n\n")
+                    if (lfIdx < 0) {
+                        return@runCatching RawResult.Failure("Invalid HTTP response from companion")
+                    }
+                    headerPart = rawResponse.substring(0, lfIdx)
+                    body = rawResponse.substring(lfIdx + 2).trim()
+                }
+
+                val statusLine = headerPart.lineSequence().firstOrNull()?.trim() ?: ""
+                val code = statusLine.split(Regex("\\s+")).getOrNull(1)?.toIntOrNull() ?: 0
                 if (code !in 200..299) {
                     return@runCatching RawResult.Failure(
                         "Companion returned HTTP $code${if (body.isNotBlank()) ": $body" else ""}"
                     )
                 }
+
                 val responseJson = JSONObject(body)
                 if (responseJson.has("ct")) {
                     val decrypted = decryptEnvelope(responseJson, secret)
@@ -271,11 +360,10 @@ object CompanionClient {
                 } else {
                     RawResult.Success(responseJson)
                 }
-            } finally {
-                conn.disconnect()
             }
         }.getOrElse { err ->
-            RawResult.Failure(err.message ?: "Unable to reach laptop companion")
+            val via = localBind?.hostAddress?.let { " via $it" } ?: ""
+            RawResult.Failure("${err.message ?: "Unable to reach laptop"}$via")
         }
     }
 

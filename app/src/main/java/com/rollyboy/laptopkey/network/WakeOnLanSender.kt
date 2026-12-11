@@ -4,7 +4,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
 
 object WakeOnLanSender {
 
@@ -48,36 +51,67 @@ object WakeOnLanSender {
         if (broadcastIp.isNotBlank()) targetHosts.add(broadcastIp.trim())
         targetHosts.add("255.255.255.255")
 
-        // Derive /24 subnet broadcast if laptopIp is IPv4
         val ipParts = laptopIp.trim().split(".")
         if (ipParts.size == 4 && ipParts.all { it.toIntOrNull() in 0..255 }) {
             targetHosts.add("${ipParts[0]}.${ipParts[1]}.${ipParts[2]}.255")
             targetHosts.add(laptopIp.trim())
         }
 
+        val localBindAddresses = mutableListOf<InetAddress>()
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            for (iface in ifaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                val name = iface.name.lowercase()
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp")) continue
+                for (ia in iface.interfaceAddresses) {
+                    val addr = ia.address as? Inet4Address ?: continue
+                    localBindAddresses.add(addr)
+                    ia.broadcast?.hostAddress?.let { targetHosts.add(it) }
+                }
+            }
+        }
+
         val sentTargets = mutableListOf<String>()
         val ports = listOf(9, 7)
 
-        runCatching {
-            DatagramSocket().use { socket ->
-                socket.broadcast = true
-                for (host in targetHosts) {
-                    val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
-                    for (port in ports) {
-                        runCatching {
-                            val packet = DatagramPacket(packetBytes, packetBytes.size, addr, port)
-                            socket.send(packet)
-                            if (port == 9) sentTargets.add(host)
+        // Send bound to each Wi-Fi / Hotspot interface so 5G cellular never hijacks WoL broadcast
+        for (bindAddr in localBindAddresses) {
+            runCatching {
+                DatagramSocket(InetSocketAddress(bindAddr, 0)).use { socket ->
+                    socket.broadcast = true
+                    for (host in targetHosts) {
+                        val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
+                        for (port in ports) {
+                            runCatching {
+                                socket.send(DatagramPacket(packetBytes, packetBytes.size, addr, port))
+                                if (port == 9) sentTargets.add(host)
+                            }
                         }
                     }
                 }
             }
-        }.onFailure { err ->
-            return@withContext Result.Failure("Failed to send WoL packet: ${err.message}")
         }
 
         if (sentTargets.isEmpty()) {
-            Result.Failure("No reachable broadcast address. Check Wi-Fi connection.")
+            runCatching {
+                DatagramSocket().use { socket ->
+                    socket.broadcast = true
+                    for (host in targetHosts) {
+                        val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
+                        for (port in ports) {
+                            runCatching {
+                                socket.send(DatagramPacket(packetBytes, packetBytes.size, addr, port))
+                                if (port == 9) sentTargets.add(host)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (sentTargets.isEmpty()) {
+            Result.Failure("No reachable Wi-Fi or Hotspot network found.")
         } else {
             Result.Success(sentTargets.distinct(), formatMac(macBytes))
         }
