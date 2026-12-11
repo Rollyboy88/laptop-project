@@ -14,3 +14,4 @@ windows-companion/build/
 windows-companion/*.spec
 __pycache__/
 *.pyc
+dist/

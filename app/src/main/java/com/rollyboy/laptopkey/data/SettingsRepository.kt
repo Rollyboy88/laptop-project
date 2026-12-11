@@ -34,13 +34,6 @@ class SettingsRepository(context: Context) {
     private val _config = MutableStateFlow(loadConfig())
     val config: StateFlow<LaptopConfig> = _config.asStateFlow()
 
-    init {
-        if (_config.value.pairingSecret.isBlank()) {
-            val generated = generatePairingSecret()
-            saveConfig(_config.value.copy(pairingSecret = generated))
-        }
-    }
-
     private fun loadConfig(): LaptopConfig {
         return LaptopConfig(
             deviceName = prefs.getString(KEY_DEVICE_NAME, "My Laptop") ?: "My Laptop",
