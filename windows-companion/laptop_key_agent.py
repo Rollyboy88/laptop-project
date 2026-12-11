@@ -297,7 +297,7 @@ def load_or_create_config() -> dict[str, Any]:
     env_port = os.environ.get("LAPTOP_KEY_PORT", "").strip()
 
     if CONFIG_PATH.exists():
-        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
     else:
         cfg = {
             "port": 8765,

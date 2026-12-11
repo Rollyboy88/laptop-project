@@ -35,16 +35,17 @@ foreach ($adapter in $adapters) {
     } catch {}
 }
 
-# 2. Allow Companion Port in Windows Firewall (Private networks)
+# 2. Allow Companion Port in Windows Firewall (Any profile so Public/Private Wi-Fi both work)
 $ruleName = "Laptop Key Companion Agent (TCP $Port)"
 if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol TCP -LocalPort $Port -Profile Private -Action Allow | Out-Null
-    Write-Host "[+] Firewall rule added for TCP port $Port (Private profile)." -ForegroundColor Green
+    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol TCP -LocalPort $Port -Profile Any -Action Allow | Out-Null
+    Write-Host "[+] Firewall rule added for TCP port $Port." -ForegroundColor Green
 } else {
-    Write-Host "[=] Firewall rule already exists for TCP port $Port." -ForegroundColor Gray
+    Set-NetFirewallRule -DisplayName $ruleName -Profile Any | Out-Null
+    Write-Host "[=] Firewall rule updated for TCP port $Port." -ForegroundColor Gray
 }
 
-# 3. Create/Update config.json
+# 3. Create/Update config.json (UTF-8 without BOM so Python json.loads reads it cleanly)
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $configFile = Join-Path $scriptDir "config.json"
 
@@ -59,17 +60,26 @@ if ([string]::IsNullOrWhiteSpace($PairingSecret)) {
     }
 }
 
-$configObj = @{
+$configJson = (@{
     port = $Port
     secret = $PairingSecret
-}
-$configObj | ConvertTo-Json | Set-Content -Path $configFile -Encoding UTF8
+} | ConvertTo-Json)
+[System.IO.File]::WriteAllText($configFile, $configJson)
 Write-Host "[+] Saved configuration to $configFile" -ForegroundColor Green
 
-# 4. Print connection info for Android app
-$ipv4 = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object {
-    $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown"
-} | Select-Object -First 1).IPAddress
+# 4. Print connection info for Android app (prefer active physical adapter IP over VirtualBox/WSL)
+$ipv4 = $null
+foreach ($adapter in $adapters) {
+    $cand = (Get-NetIPAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
+        $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*"
+    } | Select-Object -First 1).IPAddress
+    if ($cand) { $ipv4 = $cand; break }
+}
+if (-not $ipv4) {
+    $ipv4 = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object {
+        $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown"
+    } | Select-Object -First 1).IPAddress
+}
 
 Write-Host ""
 Write-Host "=== Enter These Values in Laptop Key Android App ===" -ForegroundColor Magenta
