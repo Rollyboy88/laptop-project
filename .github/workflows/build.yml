@@ -103,11 +103,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ls -lh dist-release
+          ASSETS=(
+            "dist-release/LaptopKey-release.apk"
+            "dist-release/LaptopKey-debug.apk"
+            "dist-release/LaptopKey-Windows-Companion.zip"
+          )
+          if [ -f "dist-release/release-win/LaptopKeyAgent.exe" ]; then
+            ASSETS+=("dist-release/release-win/LaptopKeyAgent.exe")
+          elif [ -f "dist-release/LaptopKeyAgent.exe" ]; then
+            ASSETS+=("dist-release/LaptopKeyAgent.exe")
+          fi
+          ls -lh "${ASSETS[@]}"
           if gh release view v1.0.0 >/dev/null 2>&1; then
-            gh release upload v1.0.0 dist-release/* --clobber
+            gh release upload v1.0.0 "${ASSETS[@]}" --clobber
           else
-            gh release create v1.0.0 dist-release/* \
+            gh release create v1.0.0 "${ASSETS[@]}" \
               --title "Laptop Key v1.0.0" \
               --notes "Automated GitHub Actions build of Laptop Key Android APK (debug & release) and Windows Companion (LaptopKeyAgent.exe + setup-windows.ps1)."
           fi
