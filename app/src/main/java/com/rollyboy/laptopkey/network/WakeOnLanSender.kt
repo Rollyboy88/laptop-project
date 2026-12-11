@@ -61,9 +61,9 @@ object WakeOnLanSender {
         runCatching {
             val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             for (iface in ifaces) {
-                if (!iface.isUp || iface.isLoopback) continue
+                if (!iface.isUp || iface.isLoopback || iface.isPointToPoint) continue
                 val name = iface.name.lowercase()
-                if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp")) continue
+                if (name.contains("rmnet") || name.contains("ccmni") || name.contains("pdp") || name.contains("clat")) continue
                 for (ia in iface.interfaceAddresses) {
                     val addr = ia.address as? Inet4Address ?: continue
                     localBindAddresses.add(addr)

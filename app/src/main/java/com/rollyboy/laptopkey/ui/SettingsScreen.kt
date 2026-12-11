@@ -50,7 +50,7 @@ fun SettingsScreen(
     config: LaptopConfig,
     detectedUsername: String = "",
     onGenerateSecret: () -> String,
-    onTestConnection: suspend (LaptopConfig) -> String,
+    onTestConnection: suspend (LaptopConfig) -> LaptopKeyViewModel.ConnectionCheckResult,
     onSave: (LaptopConfig) -> Unit,
     onBack: () -> Unit
 ) {
@@ -155,9 +155,13 @@ fun SettingsScreen(
                         onClick = {
                             if (isTesting) return@OutlinedButton
                             isTesting = true
-                            testStatus = "Checking connection..."
+                            testStatus = "Checking / scanning Hotspot & Wi-Fi..."
                             scope.launch {
-                                testStatus = onTestConnection(currentDraft())
+                                val res = onTestConnection(currentDraft())
+                                if (!res.discoveredIp.isNullOrBlank()) {
+                                    laptopIp = res.discoveredIp
+                                }
+                                testStatus = res.message
                                 isTesting = false
                             }
                         },
@@ -166,7 +170,7 @@ fun SettingsScreen(
                         border = BorderStroke(1.dp, LaptopKeyColors.PowerBorder.copy(alpha = 0.8f))
                     ) {
                         Text(
-                            text = if (isTesting) "Checking..." else "Test Connection",
+                            text = if (isTesting) "Scanning..." else "Test / Auto-Find Laptop",
                             color = LaptopKeyColors.PowerBorder,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -175,7 +179,11 @@ fun SettingsScreen(
                     if (!testStatus.isNullOrBlank()) {
                         Text(
                             text = testStatus!!,
-                            color = if (testStatus!!.startsWith("Offline")) LaptopKeyColors.StatusLocked else LaptopKeyColors.StatusUnlocked,
+                            color = if (testStatus!!.startsWith("Offline") || testStatus!!.contains("mismatch", ignoreCase = true)) {
+                                LaptopKeyColors.StatusLocked
+                            } else {
+                                LaptopKeyColors.StatusUnlocked
+                            },
                             fontSize = 13.sp
                         )
                     }

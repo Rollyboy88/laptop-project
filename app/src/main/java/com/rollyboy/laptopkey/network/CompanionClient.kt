@@ -2,6 +2,11 @@ package com.rollyboy.laptopkey.network
 
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -38,6 +43,12 @@ sealed class CompanionResult {
     data class Error(val message: String, val lockState: LaptopLockState? = null) : CompanionResult()
 }
 
+sealed class DiscoveryResult {
+    data class Found(val ip: String, val status: CompanionStatus) : DiscoveryResult()
+    data class SecretMismatch(val ip: String, val message: String) : DiscoveryResult()
+    data class NotFound(val searchedNetworks: List<String>) : DiscoveryResult()
+}
+
 object CompanionClient {
 
     private const val CONNECT_TIMEOUT_MS = 2500
@@ -47,6 +58,36 @@ object CompanionClient {
     private var cachedHost: String = ""
     private var cachedAddress: InetAddress? = null
     private var cachedLocalBind: InetAddress? = null
+
+    private fun isLocalLanInterface(iface: NetworkInterface): Boolean {
+        if (!iface.isUp || iface.isLoopback || iface.isPointToPoint) return false
+        val name = iface.name.lowercase()
+        return !name.contains("rmnet") &&
+            !name.contains("ccmni") &&
+            !name.contains("pdp") &&
+            !name.contains("clat") &&
+            !name.contains("tun") &&
+            !name.contains("ppp")
+    }
+
+    /**
+     * Lists active local Wi-Fi / Hotspot IPv4 addresses (excluding cellular/VPN).
+     */
+    fun getLanLocalAddresses(): List<Inet4Address> {
+        val result = mutableListOf<Inet4Address>()
+        val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList() }.getOrNull()
+            ?: return result
+        for (iface in interfaces) {
+            if (!isLocalLanInterface(iface)) continue
+            for (ia in iface.interfaceAddresses) {
+                val addr = ia.address as? Inet4Address ?: continue
+                if (ia.networkPrefixLength in 8..30) {
+                    result.add(addr)
+                }
+            }
+        }
+        return result
+    }
 
     /**
      * Finds the local IPv4 address on Wi-Fi or Phone Hotspot whose subnet matches [targetIp].
@@ -63,11 +104,7 @@ object CompanionClient {
         var prefix24Fallback: InetAddress? = null
 
         for (iface in interfaces) {
-            if (!iface.isUp || iface.isLoopback) continue
-            val name = iface.name.lowercase()
-            // Skip cellular interfaces
-            if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp")) continue
-
+            if (!isLocalLanInterface(iface)) continue
             for (ia in iface.interfaceAddresses) {
                 val addr = ia.address as? Inet4Address ?: continue
                 val localInt = ByteBuffer.wrap(addr.address).int
@@ -83,6 +120,91 @@ object CompanionClient {
             }
         }
         return prefix24Fallback
+    }
+
+    /**
+     * Scans active Hotspot / Wi-Fi /24 subnets for a running LaptopKeyAgent on [port].
+     */
+    suspend fun discoverLaptop(port: Int, secret: String): DiscoveryResult = withContext(Dispatchers.IO) {
+        val localAddrs = getLanLocalAddresses()
+        if (localAddrs.isEmpty()) {
+            return@withContext DiscoveryResult.NotFound(emptyList())
+        }
+
+        val searched = mutableListOf<String>()
+        val openCandidates = mutableListOf<Pair<String, InetAddress>>()
+        val semaphore = Semaphore(48)
+
+        for (localAddr in localAddrs) {
+            val bytes = localAddr.address
+            val p0 = bytes[0].toInt() and 0xFF
+            val p1 = bytes[1].toInt() and 0xFF
+            val p2 = bytes[2].toInt() and 0xFF
+            val selfLast = bytes[3].toInt() and 0xFF
+            val prefix = "$p0.$p1.$p2"
+            searched.add("$prefix.0/24")
+
+            val foundHosts = coroutineScope {
+                (1..254).filter { it != selfLast }.map { hostOctet ->
+                    async {
+                        val candidateIp = "$prefix.$hostOctet"
+                        semaphore.withPermit {
+                            val reachable = runCatching {
+                                Socket().use { s ->
+                                    s.bind(InetSocketAddress(localAddr, 0))
+                                    s.connect(InetSocketAddress(candidateIp, port), 180)
+                                    true
+                                }
+                            }.getOrDefault(false)
+                            if (reachable) candidateIp else null
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+
+            for (ip in foundHosts) {
+                openCandidates.add(ip to localAddr)
+            }
+        }
+
+        if (openCandidates.isEmpty()) {
+            return@withContext DiscoveryResult.NotFound(searched)
+        }
+
+        var mismatch: DiscoveryResult.SecretMismatch? = null
+        for ((ip, localAddr) in openCandidates) {
+            val started = System.currentTimeMillis()
+            val payload = JSONObject().apply {
+                put("action", "status")
+                put("ts", System.currentTimeMillis() / 1000L)
+            }
+            val bodyBytes = encryptEnvelope(payload.toString(), secret).toString().toByteArray(Charsets.UTF_8)
+            when (val res = executeHttpOverSocket(ip, port, bodyBytes, localAddr, secret)) {
+                is RawResult.Success -> {
+                    val elapsed = System.currentTimeMillis() - started
+                    val locked = res.json.optBoolean("locked", true)
+                    val hostname = res.json.optString("hostname", "")
+                    val username = res.json.optString("username", "")
+                    return@withContext DiscoveryResult.Found(
+                        ip = ip,
+                        status = CompanionStatus(
+                            lockState = if (locked) LaptopLockState.LOCKED else LaptopLockState.UNLOCKED,
+                            hostname = hostname,
+                            username = username,
+                            latencyMs = elapsed,
+                            detail = "Connected"
+                        )
+                    )
+                }
+                is RawResult.Failure -> {
+                    if (res.message.contains("401") || res.message.contains("secret", ignoreCase = true) || res.message.contains("MAC")) {
+                        mismatch = DiscoveryResult.SecretMismatch(ip, res.message)
+                    }
+                }
+            }
+        }
+
+        return@withContext mismatch ?: DiscoveryResult.NotFound(searched)
     }
 
     suspend fun fetchStatus(
@@ -284,10 +406,9 @@ object CompanionClient {
         val bodyBytes = encryptEnvelope(payload.toString(), secret).toString().toByteArray(Charsets.UTF_8)
         val localBind = findMatchingLocalAddress(trimmedIp)
 
-        // Try bound to matching Wi-Fi/Hotspot local interface first; fallback to default route if needed
-        val primary = executeHttpOverSocket(trimmedIp, port, bodyBytes, localBind, secret)
-        if (primary is RawResult.Success || localBind == null) return primary
-
+        if (localBind != null) {
+            return executeHttpOverSocket(trimmedIp, port, bodyBytes, localBind, secret)
+        }
         return executeHttpOverSocket(trimmedIp, port, bodyBytes, null, secret)
     }
 

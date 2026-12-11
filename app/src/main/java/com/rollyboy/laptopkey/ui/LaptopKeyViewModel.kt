@@ -8,6 +8,7 @@ import com.rollyboy.laptopkey.data.LaptopConfig
 import com.rollyboy.laptopkey.data.SettingsRepository
 import com.rollyboy.laptopkey.network.CompanionClient
 import com.rollyboy.laptopkey.network.CompanionResult
+import com.rollyboy.laptopkey.network.DiscoveryResult
 import com.rollyboy.laptopkey.network.LaptopLockState
 import com.rollyboy.laptopkey.network.WakeOnLanSender
 import com.rollyboy.laptopkey.security.BiometricHelper
@@ -108,11 +109,28 @@ class LaptopKeyViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         viewModelScope.launch {
-            val status = CompanionClient.fetchStatus(
+            var status = CompanionClient.fetchStatus(
                 ip = cfg.laptopIp,
                 port = cfg.companionPort,
                 secret = cfg.pairingSecret
             )
+            var foundNewIp: String? = null
+            if (status.lockState == LaptopLockState.OFFLINE && !silent) {
+                when (val found = CompanionClient.discoverLaptop(cfg.companionPort, cfg.pairingSecret)) {
+                    is DiscoveryResult.Found -> {
+                        repository.saveConfig(cfg.copy(laptopIp = found.ip))
+                        status = found.status
+                        foundNewIp = found.ip
+                    }
+                    is DiscoveryResult.SecretMismatch -> {
+                        repository.saveConfig(cfg.copy(laptopIp = found.ip))
+                        _uiState.update { it.copy(lockState = LaptopLockState.OFFLINE) }
+                        showBanner("Laptop found at ${found.ip}, but Pairing Secret mismatch!", isError = true, needsSettings = true)
+                        return@launch
+                    }
+                    is DiscoveryResult.NotFound -> Unit
+                }
+            }
             _uiState.update {
                 it.copy(
                     lockState = status.lockState,
@@ -123,8 +141,8 @@ class LaptopKeyViewModel(application: Application) : AndroidViewModel(applicatio
             }
             if (!silent) {
                 val msg = when (status.lockState) {
-                    LaptopLockState.LOCKED -> "Laptop online (${status.latencyMs}ms) • Locked"
-                    LaptopLockState.UNLOCKED -> "Laptop online (${status.latencyMs}ms) • Unlocked"
+                    LaptopLockState.LOCKED -> if (foundNewIp != null) "Auto-connected at $foundNewIp • Locked" else "Laptop online (${status.latencyMs}ms) • Locked"
+                    LaptopLockState.UNLOCKED -> if (foundNewIp != null) "Auto-connected at $foundNewIp • Unlocked" else "Laptop online (${status.latencyMs}ms) • Unlocked"
                     LaptopLockState.OFFLINE -> status.detail.ifBlank { "Laptop offline or companion not running" }
                     LaptopLockState.WAKING -> "Laptop waking up..."
                 }
@@ -341,16 +359,52 @@ class LaptopKeyViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    suspend fun testConnection(candidate: LaptopConfig): String {
-        val status = CompanionClient.fetchStatus(
-            ip = candidate.laptopIp,
-            port = candidate.companionPort,
-            secret = candidate.pairingSecret
-        )
-        return when (status.lockState) {
-            LaptopLockState.LOCKED -> "Connected to ${status.hostname.ifBlank { candidate.laptopIp }} (${status.latencyMs}ms) • Locked"
-            LaptopLockState.UNLOCKED -> "Connected to ${status.hostname.ifBlank { candidate.laptopIp }} (${status.latencyMs}ms) • Unlocked"
-            else -> "Offline: ${status.detail}"
+    data class ConnectionCheckResult(
+        val message: String,
+        val discoveredIp: String? = null
+    )
+
+    suspend fun testConnection(candidate: LaptopConfig): ConnectionCheckResult {
+        if (candidate.laptopIp.isNotBlank()) {
+            val status = CompanionClient.fetchStatus(
+                ip = candidate.laptopIp,
+                port = candidate.companionPort,
+                secret = candidate.pairingSecret
+            )
+            if (status.lockState == LaptopLockState.LOCKED || status.lockState == LaptopLockState.UNLOCKED) {
+                val stateText = if (status.lockState == LaptopLockState.LOCKED) "Locked" else "Unlocked"
+                return ConnectionCheckResult(
+                    message = "Connected to ${status.hostname.ifBlank { candidate.laptopIp }} (${status.latencyMs}ms) • $stateText"
+                )
+            }
+            if (status.detail.contains("secret", ignoreCase = true) || status.detail.contains("401")) {
+                return ConnectionCheckResult(
+                    message = "Laptop reachable at ${candidate.laptopIp}, but Pairing Secret does not match!"
+                )
+            }
+        }
+
+        // Auto-scan active Hotspot / Wi-Fi subnet if entered IP was unreachable
+        return when (val found = CompanionClient.discoverLaptop(candidate.companionPort, candidate.pairingSecret)) {
+            is DiscoveryResult.Found -> {
+                val stateText = if (found.status.lockState == LaptopLockState.LOCKED) "Locked" else "Unlocked"
+                ConnectionCheckResult(
+                    message = "Found & Connected: ${found.status.hostname.ifBlank { found.ip }} at ${found.ip} (${found.status.latencyMs}ms) • $stateText",
+                    discoveredIp = found.ip
+                )
+            }
+            is DiscoveryResult.SecretMismatch -> {
+                ConnectionCheckResult(
+                    message = "Found laptop at ${found.ip}, but Pairing Secret mismatch! Check Pairing Secret (full 32 chars).",
+                    discoveredIp = found.ip
+                )
+            }
+            is DiscoveryResult.NotFound -> {
+                val nets = if (found.searchedNetworks.isEmpty()) "none" else found.searchedNetworks.joinToString(", ")
+                ConnectionCheckResult(
+                    message = "Offline on $nets. Ensure LaptopKeyAgent.exe is running & setup-windows.ps1 ran as Administrator."
+                )
+            }
         }
     }
 
