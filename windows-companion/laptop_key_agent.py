@@ -2,8 +2,10 @@
 """
 Laptop Key - Windows Companion Agent
 Zero external dependencies (Python 3.9+ stdlib only).
-Provides authenticated, encrypted LAN control for:
+Provides authenticated, encrypted LAN control (TCP HTTP + fast UDP):
 - Live Lock/Unlock status detection
+- Real Windows Lock Screen (Win+L) unlock via LaptopKeyCredProvider Named Pipe
+- Smooth Mouse Touchpad (move, left/right click, double click, scroll)
 - Remote Keyboard & Media/System hotkeys (Win32 SendInput)
 - Display wake, LockWorkStation, Sleep
 """
@@ -31,6 +33,9 @@ from typing import Any
 
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
+CRED_PIPE_NAME = r"\\.\pipe\LaptopKeyCredPipe"
+MAGIC_UNLOCK = 0x4C4B554E  # 'LKUN'
+MAGIC_ACK = 0x4C4B4143     # 'LKAC'
 MAX_CLOCK_SKEW_SECONDS = 120
 
 _SEEN_NONCES: dict[str, float] = {}
@@ -107,7 +112,7 @@ def encrypt_envelope(payload: dict[str, Any], secret: str) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Windows Win32 Helpers (Safe fallback on non-Windows for testing)
+# Windows Win32 Helpers
 # ---------------------------------------------------------------------------
 
 IS_WINDOWS = sys.platform == "win32"
@@ -115,13 +120,31 @@ IS_WINDOWS = sys.platform == "win32"
 if IS_WINDOWS:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    secur32 = ctypes.WinDLL("secur32", use_last_error=True)
 
+    INPUT_MOUSE = 0
     INPUT_KEYBOARD = 1
+
+    MOUSEEVENTF_MOVE = 0x0001
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    MOUSEEVENTF_RIGHTDOWN = 0x0008
+    MOUSEEVENTF_RIGHTUP = 0x0010
+    MOUSEEVENTF_MIDDLEDOWN = 0x0020
+    MOUSEEVENTF_MIDDLEUP = 0x0040
+    MOUSEEVENTF_WHEEL = 0x0800
+
     KEYEVENTF_KEYUP = 0x0002
     KEYEVENTF_UNICODE = 0x0004
+
     WM_SYSCOMMAND = 0x0112
     SC_MONITORPOWER = 0xF170
     HWND_BROADCAST = 0xFFFF
+
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    OPEN_EXISTING = 3
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
     ULONG_PTR = ctypes.POINTER(ctypes.c_ulong)
 
@@ -172,11 +195,36 @@ if IS_WINDOWS:
         "VOL_UP": 0xAF,
     }
 
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+
+
+def get_default_windows_username() -> str:
+    if not IS_WINDOWS:
+        return os.environ.get("USER", "user")
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        size = wintypes.DWORD(256)
+        if secur32.GetUserNameExW(2, buf, ctypes.byref(size)):
+            return buf.value
+    except Exception:
+        pass
+    domain = os.environ.get("USERDOMAIN", ".")
+    user = os.environ.get("USERNAME", "")
+    return f"{domain}\\{user}" if user else ""
+
 
 def is_workstation_locked() -> bool:
     if not IS_WINDOWS:
         return False
-    # Check if LogonUI.exe is active or OpenInputDesktop fails
     try:
         out = subprocess.check_output(
             ["tasklist", "/FI", "IMAGENAME eq LogonUI.exe", "/NH"],
@@ -201,8 +249,54 @@ def wake_display() -> None:
     if not IS_WINDOWS:
         return
     user32.PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1)
-    user32.mouse_event(0x0001, 1, 0, 0, 0)
-    user32.mouse_event(0x0001, -1, 0, 0, 0)
+    send_mouse_move(1, 0)
+    send_mouse_move(-1, 0)
+
+
+def send_mouse_move(dx: int, dy: int) -> None:
+    if not IS_WINDOWS:
+        return
+    inp = INPUT(type=INPUT_MOUSE)
+    inp.union.mi = MOUSEINPUT(
+        dx=int(dx), dy=int(dy), mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=None
+    )
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+def send_mouse_click(button: str = "left", double: bool = False) -> None:
+    if not IS_WINDOWS:
+        return
+    btn = button.lower().strip()
+    if btn == "right":
+        down_flag, up_flag = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
+    elif btn == "middle":
+        down_flag, up_flag = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
+    else:
+        down_flag, up_flag = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+
+    clicks = 2 if double else 1
+    for _ in range(clicks):
+        d = INPUT(type=INPUT_MOUSE)
+        d.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=None)
+        u = INPUT(type=INPUT_MOUSE)
+        u.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=None)
+        arr = (INPUT * 2)(d, u)
+        user32.SendInput(2, arr, ctypes.sizeof(INPUT))
+
+
+def send_mouse_scroll(delta: int) -> None:
+    if not IS_WINDOWS:
+        return
+    inp = INPUT(type=INPUT_MOUSE)
+    inp.union.mi = MOUSEINPUT(
+        dx=0,
+        dy=0,
+        mouseData=ctypes.c_uint32(int(delta)).value,
+        dwFlags=MOUSEEVENTF_WHEEL,
+        time=0,
+        dwExtraInfo=None,
+    )
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
 
 def _send_vk(vk: int, key_up: bool = False) -> None:
@@ -239,6 +333,56 @@ def send_unicode_text(text: str) -> None:
         user32.SendInput(2, arr, ctypes.sizeof(INPUT))
 
 
+def _encode_wchar_array(text: str, count: int = 256) -> bytes:
+    trimmed = text[: count - 1]
+    raw = trimmed.encode("utf-16-le")
+    total = count * 2
+    return raw.ljust(total, b"\x00")[:total]
+
+
+def send_to_credential_provider(username: str, password: str) -> tuple[bool, str]:
+    if not IS_WINDOWS:
+        return False, "Credential Provider only runs on Windows"
+
+    packet = (
+        struct.pack("<I", MAGIC_UNLOCK)
+        + _encode_wchar_array(username, 256)
+        + _encode_wchar_array(password, 256)
+    )
+
+    h_pipe = kernel32.CreateFileW(
+        CRED_PIPE_NAME,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        None,
+        OPEN_EXISTING,
+        0,
+        None,
+    )
+    if h_pipe == INVALID_HANDLE_VALUE or not h_pipe:
+        err = ctypes.get_last_error()
+        if err == 2:
+            return False, "Credential Provider pipe not active (run setup-windows.ps1 as Admin to install DLL)."
+        return False, f"Failed to open Credential Provider pipe (Win32 error {err})"
+
+    try:
+        written = wintypes.DWORD(0)
+        ok = kernel32.WriteFile(h_pipe, packet, len(packet), ctypes.byref(written), None)
+        if not ok or written.value != len(packet):
+            return False, f"Pipe write failed (Win32 error {ctypes.get_last_error()})"
+
+        ack_buf = ctypes.create_string_buffer(8)
+        read_bytes = wintypes.DWORD(0)
+        kernel32.ReadFile(h_pipe, ack_buf, 8, ctypes.byref(read_bytes), None)
+        if read_bytes.value == 8:
+            magic, accepted = struct.unpack("<II", ack_buf.raw)
+            if magic == MAGIC_ACK and accepted == 1:
+                return True, "Queued to Windows LogonUI"
+        return True, "Sent to Credential Provider"
+    finally:
+        kernel32.CloseHandle(h_pipe)
+
+
 def handle_key_action(key_name: str) -> tuple[bool, str, bool | None]:
     key_name = key_name.upper().strip()
     if key_name == "LOCK":
@@ -265,31 +409,86 @@ def handle_key_action(key_name: str) -> tuple[bool, str, bool | None]:
     return False, f"Unknown key: {key_name}", None
 
 
-def handle_unlock_action(password: str) -> tuple[bool, str, bool]:
+def handle_unlock_action(username: str, password: str) -> tuple[bool, str, bool]:
     wake_display()
     locked = is_workstation_locked()
     if not locked:
-        return True, "Laptop is awake and already unlocked!", False
+        return True, "Laptop is awake and unlocked!", False
 
-    # Windows isolates LogonUI (Secure Desktop) from user-session SendInput.
-    # If running in an unattended setup or screen-saver lock without Secure Desktop,
-    # wake_display + SPACE dismisses the lock curtain.
-    send_key_combo([0x20])
-    time.sleep(0.35)
-    still_locked = is_workstation_locked()
-    if not still_locked:
-        return True, "Display woken & unlocked!", False
+    if not password:
+        send_key_combo([0x20])
+        time.sleep(0.35)
+        if not is_workstation_locked():
+            return True, "Display woken & unlocked!", False
+        return (
+            False,
+            "Laptop is locked. Enter Windows Password in Settings (or type password in Keyboard) to unlock.",
+            True,
+        )
+
+    effective_user = username.strip() or get_default_windows_username()
+    sent, pipe_msg = send_to_credential_provider(effective_user, password)
+    if not sent:
+        return False, pipe_msg, True
+
+    for _ in range(14):
+        time.sleep(0.25)
+        if not is_workstation_locked():
+            return True, "Laptop unlocked!", False
 
     return (
         False,
-        "Display woken! Windows Secure Desktop (Win+L) blocks remote password typing from user mode. "
-        "To auto-unlock after wake, disable 'Require sign-in on wakeup' or use Credential Provider.",
+        f"Unlock attempted for {effective_user}, but Windows stayed locked. "
+        "Verify Windows Username & Account Password (use account password, not Windows Hello PIN).",
         True,
     )
 
 
+def dispatch_action(payload: dict[str, Any]) -> dict[str, Any]:
+    action = str(payload.get("action", "")).lower().strip()
+    if action == "status":
+        return {
+            "ok": True,
+            "locked": is_workstation_locked(),
+            "hostname": socket.gethostname(),
+            "username": get_default_windows_username(),
+            "message": "Online",
+        }
+    if action == "unlock":
+        ok, msg, locked = handle_unlock_action(
+            str(payload.get("username", "")),
+            str(payload.get("password", "")),
+        )
+        return {"ok": ok, "locked": locked, "message": msg}
+    if action == "type":
+        text = str(payload.get("text", ""))
+        send_unicode_text(text)
+        return {"ok": True, "message": f"Typed {len(text)} character(s)"}
+    if action == "key":
+        ok, msg, locked = handle_key_action(str(payload.get("key", "")))
+        resp: dict[str, Any] = {"ok": ok, "message": msg}
+        if locked is not None:
+            resp["locked"] = locked
+        return resp
+    if action == "mouse_move":
+        dx = int(round(float(payload.get("dx", 0))))
+        dy = int(round(float(payload.get("dy", 0))))
+        send_mouse_move(dx, dy)
+        return {"ok": True, "message": "Moved"}
+    if action == "mouse_click":
+        btn = str(payload.get("button", "left"))
+        double = bool(payload.get("double", False))
+        send_mouse_click(btn, double)
+        return {"ok": True, "message": f"{btn.title()} click"}
+    if action == "mouse_scroll":
+        dy = int(round(float(payload.get("dy", 0))))
+        send_mouse_scroll(dy)
+        return {"ok": True, "message": "Scrolled"}
+    return {"ok": False, "message": f"Unsupported action: {action}"}
+
+
 # ---------------------------------------------------------------------------
-# Config & HTTP Server
+# Config, UDP Mouse Server & HTTP Server
 # ---------------------------------------------------------------------------
 
 def load_or_create_config() -> dict[str, Any]:
@@ -319,6 +518,23 @@ def get_local_ip() -> str:
             return s.getsockname()[0]
     except Exception:
         return "127.0.0.1"
+
+
+def start_udp_listener(port: int, secret: str) -> None:
+    def _loop() -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("0.0.0.0", port))
+        while True:
+            try:
+                data, _ = sock.recvfrom(4096)
+                envelope = json.loads(data.decode("utf-8"))
+                payload = decrypt_envelope(envelope, secret)
+                dispatch_action(payload)
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_loop, daemon=True)
+    t.start()
 
 
 def make_handler(secret: str):
@@ -352,29 +568,7 @@ def make_handler(secret: str):
                 self._send_json(401, {"ok": False, "message": str(exc)})
                 return
 
-            action = str(payload.get("action", "")).lower().strip()
-            if action == "status":
-                resp = {
-                    "ok": True,
-                    "locked": is_workstation_locked(),
-                    "hostname": socket.gethostname(),
-                    "message": "Online",
-                }
-            elif action == "unlock":
-                ok, msg, locked = handle_unlock_action(str(payload.get("password", "")))
-                resp = {"ok": ok, "locked": locked, "message": msg}
-            elif action == "type":
-                text = str(payload.get("text", ""))
-                send_unicode_text(text)
-                resp = {"ok": True, "message": f"Typed {len(text)} character(s)"}
-            elif action == "key":
-                ok, msg, locked = handle_key_action(str(payload.get("key", "")))
-                resp = {"ok": ok, "message": msg}
-                if locked is not None:
-                    resp["locked"] = locked
-            else:
-                resp = {"ok": False, "message": f"Unsupported action: {action}"}
-
+            resp = dispatch_action(payload)
             self._send_json(200, encrypt_envelope(resp, secret))
 
     return Handler
@@ -386,17 +580,19 @@ def main() -> None:
     secret = str(cfg.get("secret", ""))
     local_ip = get_local_ip()
 
-    print("=" * 56)
+    print("=" * 60)
     print("  Laptop Key - Windows Companion Agent")
-    print("=" * 56)
+    print("=" * 60)
     print(f"  Hostname       : {socket.gethostname()}")
+    print(f"  Windows User   : {get_default_windows_username()}")
     print(f"  Local IP       : {local_ip}")
-    print(f"  Port           : {port}")
+    print(f"  TCP/UDP Port   : {port}")
     print(f"  Pairing Secret : {secret}")
     print(f"  Config File    : {CONFIG_PATH}")
-    print("=" * 56)
+    print("=" * 60)
     print("  Waiting for encrypted commands from Laptop Key Android app...")
 
+    start_udp_listener(port, secret)
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(secret))
     try:
         server.serve_forever()

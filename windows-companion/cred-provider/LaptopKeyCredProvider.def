@@ -1,0 +1,4 @@
+LIBRARY LaptopKeyCredProvider
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE

@@ -1,24 +1,24 @@
 # Windows Companion Setup
 
-`LaptopKeyAgent` runs on your Windows laptop so the **Laptop Key** Android app can check lock status, wake/unlock, and type via Remote Keyboard over your local Wi-Fi.
+`LaptopKeyAgent.exe` + `LaptopKeyCredProvider.dll` enable full remote control of your Windows laptop from the **Laptop Key** Android app:
+- **Real `Win + L` Lock Screen Unlock** (both via **Unlock with Fingerprint** and via typing your password in **Mobile Keyboard**)
+- **Touchpad Mouse & Clicks** (real-time cursor movement over UDP, Left Click, Right Click, Two-finger Scroll)
+- **Remote Keyboard & System Controls**
 
 ## Quick Start
 
-1. Run **PowerShell as Administrator** inside this folder and execute:
+1. Extract `LaptopKey-Windows-Companion.zip` on your Windows laptop.
+2. Open **PowerShell as Administrator** inside that folder and run:
    ```powershell
-   Set-ExecutionPolicy -Scope Process Bypass
-   .\setup-windows.ps1
+   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; .\setup-windows.ps1
    ```
-   This enables Wake-on-LAN on your network adapter, opens TCP port `8765` in Windows Firewall, creates `config.json`, and prints your **MAC Address**, **Local IP**, and **Pairing Secret**.
+   This:
+   - Enables Wake-on-LAN on your active network adapter
+   - Opens TCP & UDP port `8765` in Windows Firewall
+   - Installs `LaptopKeyCredProvider.dll` into `C:\Windows\System32\` for real `Win+L` unlock
+   - Prints your **MAC Address**, **Laptop IP**, **Port**, **Pairing Secret**, and **Windows Username**
+3. Double-click **`LaptopKeyAgent.exe`** (or run `.\LaptopKeyAgent.exe`) and keep it running.
+4. In the Android app **Settings**, enter the printed values plus your **Windows Account Password** *(use your account password, not Windows Hello PIN)*.
 
-2. Start the agent using either:
-   - The compiled **`LaptopKeyAgent.exe`** from [GitHub Releases](../../releases), **or**
-   - Python 3.9+:
-     ```powershell
-     python laptop_key_agent.py
-     ```
-
-3. Enter the printed **MAC Address**, **Laptop IP**, **Port**, and **Pairing Secret** in **Settings** inside the Android app.
-
-## About Windows Lock Screen (`Win + L`)
-Windows isolates `LogonUI.exe` (Secure Desktop) from standard user-mode keyboard injection (`SendInput`). When your display sleeps or shows the lock curtain without requiring sign-in on wake, `Unlock with Fingerprint` wakes and enters the desktop immediately. When fully locked at the password prompt, Wake-on-LAN and display wake still operate, and full keyboard/system control activates as soon as the session is unlocked.
+## Uninstall Credential Provider
+If you ever want to remove `LaptopKeyCredProvider.dll`, run `.\uninstall-cred-provider.ps1` as Administrator.

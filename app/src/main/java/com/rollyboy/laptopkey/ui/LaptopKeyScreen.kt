@@ -62,6 +62,7 @@ fun LaptopKeyScreen(
     onPowerOnClick: () -> Unit,
     onUnlockClick: () -> Unit,
     onKeyboardClick: () -> Unit,
+    onMouseClick: () -> Unit,
     onDismissBanner: () -> Unit
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "ambientGlow")
@@ -87,7 +88,6 @@ fun LaptopKeyScreen(
                 )
             )
     ) {
-        // Full-bleed space purple glow background from asset pack
         Image(
             painter = painterResource(id = R.drawable.bg_space_glow),
             contentDescription = null,
@@ -108,7 +108,7 @@ fun LaptopKeyScreen(
         ) {
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Top App Bar matching Laptop-Key-Preview.png
+            // Top App Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -150,7 +150,7 @@ fun LaptopKeyScreen(
                 }
             }
 
-            // Hero Laptop Artwork blended seamlessly into background
+            // Hero Laptop Artwork
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -165,7 +165,6 @@ fun LaptopKeyScreen(
                         .fillMaxSize()
                         .clip(RoundedCornerShape(24.dp))
                 )
-                // Edge fade overlay so artwork melts cleanly into #080C23 canvas
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -298,36 +297,63 @@ fun LaptopKeyScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 3. Keyboard Button (#C294FC lavender border)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(60.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(LaptopKeyColors.KeyboardFill.copy(alpha = 0.88f))
-                    .border(
-                        width = 1.5.dp,
-                        color = LaptopKeyColors.KeyboardBorder,
-                        shape = RoundedCornerShape(20.dp)
-                    )
-                    .clickable(onClick = onKeyboardClick),
-                contentAlignment = Alignment.Center
+            // 3. Keyboard Button + Circular Mouse Button (matching 01-Home-Mouse-Button.png)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(60.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(LaptopKeyColors.KeyboardFill.copy(alpha = 0.88f))
+                        .border(
+                            width = 1.5.dp,
+                            color = LaptopKeyColors.KeyboardBorder,
+                            shape = RoundedCornerShape(20.dp)
+                        )
+                        .clickable(onClick = onKeyboardClick),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_keyboard),
+                            contentDescription = null,
+                            tint = Color.Unspecified,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Text(
+                            text = "Keyboard",
+                            color = LaptopKeyColors.TextPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(60.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF151638))
+                        .border(
+                            width = 1.6.dp,
+                            color = LaptopKeyColors.KeyboardBorder,
+                            shape = CircleShape
+                        )
+                        .clickable(onClick = onMouseClick),
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        painter = painterResource(id = R.drawable.ic_keyboard),
-                        contentDescription = null,
+                        painter = painterResource(id = R.drawable.ic_mouse),
+                        contentDescription = "Mouse",
                         tint = Color.Unspecified,
-                        modifier = Modifier.size(26.dp)
-                    )
-                    Text(
-                        text = "Keyboard",
-                        color = LaptopKeyColors.TextPrimary,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.SemiBold
+                        modifier = Modifier.size(28.dp)
                     )
                 }
             }
@@ -383,7 +409,6 @@ fun LaptopKeyScreen(
 
             Spacer(modifier = Modifier.height(22.dp))
 
-            // Subtle gesture indicator bar matching preview aesthetic
             Box(
                 modifier = Modifier
                     .width(72.dp)
@@ -481,7 +506,6 @@ private fun DeviceStatusCard(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            // Status Badge Pill
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))

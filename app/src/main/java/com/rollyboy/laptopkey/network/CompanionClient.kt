@@ -7,7 +7,10 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -25,19 +28,24 @@ enum class LaptopLockState {
 data class CompanionStatus(
     val lockState: LaptopLockState,
     val hostname: String = "",
+    val username: String = "",
     val latencyMs: Long = 0L,
     val detail: String = ""
 )
 
 sealed class CompanionResult {
     data class Ok(val message: String, val lockState: LaptopLockState? = null) : CompanionResult()
-    data class Error(val message: String) : CompanionResult()
+    data class Error(val message: String, val lockState: LaptopLockState? = null) : CompanionResult()
 }
 
 object CompanionClient {
 
     private const val CONNECT_TIMEOUT_MS = 2500
-    private const val READ_TIMEOUT_MS = 4000
+    private const val READ_TIMEOUT_MS = 6500
+
+    private var udpSocket: DatagramSocket? = null
+    private var cachedHost: String = ""
+    private var cachedAddress: InetAddress? = null
 
     suspend fun fetchStatus(
         ip: String,
@@ -60,10 +68,12 @@ object CompanionClient {
                 val elapsed = System.currentTimeMillis() - started
                 val locked = res.json.optBoolean("locked", true)
                 val hostname = res.json.optString("hostname", "")
+                val username = res.json.optString("username", "")
                 val msg = res.json.optString("message", "Connected")
                 CompanionStatus(
                     lockState = if (locked) LaptopLockState.LOCKED else LaptopLockState.UNLOCKED,
                     hostname = hostname,
+                    username = username,
                     latencyMs = elapsed,
                     detail = msg
                 )
@@ -81,10 +91,12 @@ object CompanionClient {
         ip: String,
         port: Int,
         secret: String,
+        windowsUsername: String,
         windowsPassword: String
     ): CompanionResult = withContext(Dispatchers.IO) {
         val payload = JSONObject().apply {
             put("action", "unlock")
+            put("username", windowsUsername)
             put("password", windowsPassword)
             put("ts", System.currentTimeMillis() / 1000L)
         }
@@ -119,6 +131,77 @@ object CompanionClient {
         sendCommand(ip, port, secret, payload)
     }
 
+    suspend fun sendMouseClick(
+        ip: String,
+        port: Int,
+        secret: String,
+        button: String,
+        doubleClick: Boolean = false
+    ): CompanionResult = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("action", "mouse_click")
+            put("button", button)
+            put("double", doubleClick)
+            put("ts", System.currentTimeMillis() / 1000L)
+        }
+        sendCommand(ip, port, secret, payload)
+    }
+
+    suspend fun sendMouseMoveUdp(
+        ip: String,
+        port: Int,
+        secret: String,
+        dx: Int,
+        dy: Int
+    ) = withContext(Dispatchers.IO) {
+        if (ip.isBlank() || secret.isBlank() || (dx == 0 && dy == 0)) return@withContext
+        val payload = JSONObject().apply {
+            put("action", "mouse_move")
+            put("dx", dx)
+            put("dy", dy)
+            put("ts", System.currentTimeMillis() / 1000L)
+        }
+        sendUdpPacket(ip, port, secret, payload)
+    }
+
+    suspend fun sendMouseScrollUdp(
+        ip: String,
+        port: Int,
+        secret: String,
+        dy: Int
+    ) = withContext(Dispatchers.IO) {
+        if (ip.isBlank() || secret.isBlank() || dy == 0) return@withContext
+        val payload = JSONObject().apply {
+            put("action", "mouse_scroll")
+            put("dy", dy)
+            put("ts", System.currentTimeMillis() / 1000L)
+        }
+        sendUdpPacket(ip, port, secret, payload)
+    }
+
+    private fun sendUdpPacket(
+        ip: String,
+        port: Int,
+        secret: String,
+        payload: JSONObject
+    ) {
+        runCatching {
+            val trimmedIp = ip.trim()
+            val addr = if (cachedHost == trimmedIp && cachedAddress != null) {
+                cachedAddress!!
+            } else {
+                InetAddress.getByName(trimmedIp).also {
+                    cachedHost = trimmedIp
+                    cachedAddress = it
+                }
+            }
+            val sock = udpSocket ?: DatagramSocket().also { udpSocket = it }
+            val bytes = encryptEnvelope(payload.toString(), secret).toString().toByteArray(Charsets.UTF_8)
+            val packet = DatagramPacket(bytes, bytes.size, addr, port)
+            sock.send(packet)
+        }
+    }
+
     private fun sendCommand(
         ip: String,
         port: Int,
@@ -135,11 +218,10 @@ object CompanionClient {
             is RawResult.Success -> {
                 val ok = res.json.optBoolean("ok", false)
                 val msg = res.json.optString("message", if (ok) "Done" else "Command rejected")
-                val hasLocked = res.json.has("locked")
-                val state = if (hasLocked) {
+                val state = if (res.json.has("locked")) {
                     if (res.json.optBoolean("locked", true)) LaptopLockState.LOCKED else LaptopLockState.UNLOCKED
                 } else null
-                if (ok) CompanionResult.Ok(msg, state) else CompanionResult.Error(msg)
+                if (ok) CompanionResult.Ok(msg, state) else CompanionResult.Error(msg, state)
             }
             is RawResult.Failure -> CompanionResult.Error(res.message)
         }

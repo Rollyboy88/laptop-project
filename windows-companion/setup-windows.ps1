@@ -1,6 +1,10 @@
 <#
 .SYNOPSIS
-    Configures Windows for Laptop Key (Wake-on-LAN, Firewall, Pairing Secret, Auto-Start).
+    Configures Windows for Laptop Key:
+    - Enables Wake-on-LAN on active network adapters
+    - Opens TCP & UDP port 8765 in Windows Firewall (Any profile)
+    - Installs & registers LaptopKeyCredProvider.dll for real Win+L fingerprint/password unlock
+    - Saves UTF-8 (no BOM) config.json and prints connection details
     Run in PowerShell as Administrator.
 #>
 
@@ -35,20 +39,45 @@ foreach ($adapter in $adapters) {
     } catch {}
 }
 
-# 2. Allow Companion Port in Windows Firewall (Any profile so Public/Private Wi-Fi both work)
-$ruleName = "Laptop Key Companion Agent (TCP $Port)"
-if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol TCP -LocalPort $Port -Profile Any -Action Allow | Out-Null
-    Write-Host "[+] Firewall rule added for TCP port $Port." -ForegroundColor Green
+# 2. Allow Companion TCP & UDP Port in Windows Firewall (Any profile)
+$tcpRule = "Laptop Key Companion Agent (TCP $Port)"
+if (-not (Get-NetFirewallRule -DisplayName $tcpRule -ErrorAction SilentlyContinue)) {
+    New-NetFirewallRule -DisplayName $tcpRule -Direction Inbound -Protocol TCP -LocalPort $Port -Profile Any -Action Allow | Out-Null
 } else {
-    Set-NetFirewallRule -DisplayName $ruleName -Profile Any | Out-Null
-    Write-Host "[=] Firewall rule updated for TCP port $Port." -ForegroundColor Gray
+    Set-NetFirewallRule -DisplayName $tcpRule -Profile Any | Out-Null
+}
+$udpRule = "Laptop Key Companion Agent (UDP $Port)"
+if (-not (Get-NetFirewallRule -DisplayName $udpRule -ErrorAction SilentlyContinue)) {
+    New-NetFirewallRule -DisplayName $udpRule -Direction Inbound -Protocol UDP -LocalPort $Port -Profile Any -Action Allow | Out-Null
+} else {
+    Set-NetFirewallRule -DisplayName $udpRule -Profile Any | Out-Null
+}
+Write-Host "[+] Firewall rules ready for TCP & UDP port $Port." -ForegroundColor Green
+
+# 3. Install Windows Credential Provider DLL (for real Win+L lock screen unlock)
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$dllSource = Join-Path $scriptDir "LaptopKeyCredProvider.dll"
+$dllDest = "$env:SystemRoot\System32\LaptopKeyCredProvider.dll"
+$clsid = "{7E4B2A91-3C8F-4A1D-9B2E-5F8A1C4D7E20}"
+
+if (Test-Path $dllSource) {
+    Copy-Item -Path $dllSource -Destination $dllDest -Force
+    New-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$clsid" -Force | Out-Null
+    Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$clsid" -Name "(Default)" -Value "LaptopKeyCredProvider"
+
+    New-Item -Path "HKLM:\SOFTWARE\Classes\CLSID\$clsid" -Force | Out-Null
+    Set-ItemProperty -Path "HKLM:\SOFTWARE\Classes\CLSID\$clsid" -Name "(Default)" -Value "LaptopKeyCredProvider"
+
+    New-Item -Path "HKLM:\SOFTWARE\Classes\CLSID\$clsid\InprocServer32" -Force | Out-Null
+    Set-ItemProperty -Path "HKLM:\SOFTWARE\Classes\CLSID\$clsid\InprocServer32" -Name "(Default)" -Value $dllDest
+    Set-ItemProperty -Path "HKLM:\SOFTWARE\Classes\CLSID\$clsid\InprocServer32" -Name "ThreadingModel" -Value "Apartment"
+    Write-Host "[+] Installed & registered LaptopKeyCredProvider.dll for Win+L unlock." -ForegroundColor Green
+} else {
+    Write-Host "[!] LaptopKeyCredProvider.dll not found in $scriptDir (Win+L unlock will not be available)." -ForegroundColor Yellow
 }
 
-# 3. Create/Update config.json (UTF-8 without BOM so Python json.loads reads it cleanly)
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+# 4. Create/Update config.json (UTF-8 without BOM)
 $configFile = Join-Path $scriptDir "config.json"
-
 if ([string]::IsNullOrWhiteSpace($PairingSecret)) {
     if (Test-Path $configFile) {
         $existing = Get-Content $configFile -Raw | ConvertFrom-Json
@@ -67,7 +96,7 @@ $configJson = (@{
 [System.IO.File]::WriteAllText($configFile, $configJson)
 Write-Host "[+] Saved configuration to $configFile" -ForegroundColor Green
 
-# 4. Print connection info for Android app (prefer active physical adapter IP over VirtualBox/WSL)
+# 5. Print connection info for Android app (prefer active physical adapter IP)
 $ipv4 = $null
 foreach ($adapter in $adapters) {
     $cand = (Get-NetIPAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
@@ -81,14 +110,17 @@ if (-not $ipv4) {
     } | Select-Object -First 1).IPAddress
 }
 
+$winUser = "$env:USERDOMAIN\$env:USERNAME"
+
 Write-Host ""
 Write-Host "=== Enter These Values in Laptop Key Android App ===" -ForegroundColor Magenta
 foreach ($adapter in $adapters) {
     $mac = $adapter.MacAddress -replace "-", ":"
-    Write-Host "  MAC Address    : $mac  ($($adapter.Name))" -ForegroundColor Cyan
+    Write-Host "  MAC Address      : $mac  ($($adapter.Name))" -ForegroundColor Cyan
 }
-Write-Host "  Laptop IP      : $ipv4" -ForegroundColor Cyan
-Write-Host "  Port           : $Port" -ForegroundColor Cyan
-Write-Host "  Pairing Secret : $PairingSecret" -ForegroundColor Cyan
+Write-Host "  Laptop IP        : $ipv4" -ForegroundColor Cyan
+Write-Host "  Port             : $Port" -ForegroundColor Cyan
+Write-Host "  Pairing Secret   : $PairingSecret" -ForegroundColor Cyan
+Write-Host "  Windows Username : $winUser" -ForegroundColor Cyan
 Write-Host "=====================================================" -ForegroundColor Magenta
-Write-Host "Note: Also ensure Wake-on-LAN is enabled in BIOS/UEFI and Fast Startup is disabled if power-on from S5 shutdown is needed." -ForegroundColor Yellow
+Write-Host "Note: Enter your Windows Account Password (not PIN) in app Settings for Win+L fingerprint unlock." -ForegroundColor Yellow

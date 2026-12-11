@@ -46,11 +46,16 @@ jobs:
           path: release-apks/*.apk
 
   build-windows:
-    name: Build Windows Companion EXE
+    name: Build Windows Companion & CredProvider
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up MSVC (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -60,13 +65,17 @@ jobs:
       - name: Install PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
 
-      - name: Build LaptopKeyAgent.exe
+      - name: Build LaptopKeyAgent.exe & LaptopKeyCredProvider.dll
         shell: pwsh
         run: |
-          pyinstaller --onefile --name LaptopKeyAgent windows-companion/laptop_key_agent.py
           New-Item -ItemType Directory -Force -Path release-win | Out-Null
+          cl /nologo /O2 /MT /EHsc /LD windows-companion/cred-provider/LaptopKeyCredProvider.cpp /Fe:release-win/LaptopKeyCredProvider.dll /link /DEF:windows-companion/cred-provider/LaptopKeyCredProvider.def credui.lib secur32.lib advapi32.lib ole32.lib shlwapi.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pyinstaller --onefile --name LaptopKeyAgent windows-companion/laptop_key_agent.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item dist/LaptopKeyAgent.exe release-win/LaptopKeyAgent.exe
           Copy-Item windows-companion/setup-windows.ps1 release-win/setup-windows.ps1
+          Copy-Item windows-companion/uninstall-cred-provider.ps1 release-win/uninstall-cred-provider.ps1
           Copy-Item windows-companion/README.md release-win/README.md
           Compress-Archive -Path release-win/* -DestinationPath LaptopKey-Windows-Companion.zip -Force
 
@@ -76,6 +85,7 @@ jobs:
           name: LaptopKey-Windows-Companion
           path: |
             release-win/LaptopKeyAgent.exe
+            release-win/LaptopKeyCredProvider.dll
             LaptopKey-Windows-Companion.zip
 
   publish-release:
@@ -99,7 +109,7 @@ jobs:
           name: LaptopKey-Windows-Companion
           path: dist-release
 
-      - name: Create or Update Release v1.0.0
+      - name: Create or Update Release v2.0.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -113,11 +123,16 @@ jobs:
           elif [ -f "dist-release/LaptopKeyAgent.exe" ]; then
             ASSETS+=("dist-release/LaptopKeyAgent.exe")
           fi
+          if [ -f "dist-release/release-win/LaptopKeyCredProvider.dll" ]; then
+            ASSETS+=("dist-release/release-win/LaptopKeyCredProvider.dll")
+          elif [ -f "dist-release/LaptopKeyCredProvider.dll" ]; then
+            ASSETS+=("dist-release/LaptopKeyCredProvider.dll")
+          fi
           ls -lh "${ASSETS[@]}"
-          if gh release view v1.0.0 >/dev/null 2>&1; then
-            gh release upload v1.0.0 "${ASSETS[@]}" --clobber
+          if gh release view v2.0.0 >/dev/null 2>&1; then
+            gh release upload v2.0.0 "${ASSETS[@]}" --clobber
           else
-            gh release create v1.0.0 "${ASSETS[@]}" \
-              --title "Laptop Key v1.0.0" \
-              --notes "Automated GitHub Actions build of Laptop Key Android APK (debug & release) and Windows Companion (LaptopKeyAgent.exe + setup-windows.ps1)."
+            gh release create v2.0.0 "${ASSETS[@]}" \
+              --title "Laptop Key v2.0.0" \
+              --notes "Laptop Key v2.0.0: Real Win+L Credential Provider unlock (Fingerprint + Mobile Keyboard password), Touchpad Mouse & Clicks, and On-Screen Neon Keyboard."
           fi

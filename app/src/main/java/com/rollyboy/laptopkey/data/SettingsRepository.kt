@@ -22,8 +22,10 @@ data class LaptopConfig(
     val laptopIp: String = "",
     val companionPort: Int = 8765,
     val pairingSecret: String = "",
+    val windowsUsername: String = "",
     val windowsPassword: String = "",
-    val requireBiometric: Boolean = true
+    val requireBiometric: Boolean = true,
+    val touchpadSensitivity: Float = 1.6f
 )
 
 class SettingsRepository(context: Context) {
@@ -48,8 +50,10 @@ class SettingsRepository(context: Context) {
             laptopIp = prefs.getString(KEY_LAPTOP_IP, "") ?: "",
             companionPort = prefs.getInt(KEY_COMPANION_PORT, 8765),
             pairingSecret = decryptString(prefs.getString(KEY_PAIRING_SECRET, null)),
+            windowsUsername = decryptString(prefs.getString(KEY_WINDOWS_USERNAME, null)),
             windowsPassword = decryptString(prefs.getString(KEY_WINDOWS_PASSWORD, null)),
-            requireBiometric = prefs.getBoolean(KEY_REQUIRE_BIOMETRIC, true)
+            requireBiometric = prefs.getBoolean(KEY_REQUIRE_BIOMETRIC, true),
+            touchpadSensitivity = prefs.getFloat(KEY_TOUCHPAD_SENSITIVITY, 1.6f).coerceIn(0.6f, 3.5f)
         )
     }
 
@@ -62,8 +66,10 @@ class SettingsRepository(context: Context) {
             .putString(KEY_LAPTOP_IP, newConfig.laptopIp.trim())
             .putInt(KEY_COMPANION_PORT, newConfig.companionPort.coerceIn(1, 65535))
             .putString(KEY_PAIRING_SECRET, encryptString(newConfig.pairingSecret.trim()))
+            .putString(KEY_WINDOWS_USERNAME, encryptString(newConfig.windowsUsername.trim()))
             .putString(KEY_WINDOWS_PASSWORD, encryptString(newConfig.windowsPassword))
             .putBoolean(KEY_REQUIRE_BIOMETRIC, newConfig.requireBiometric)
+            .putFloat(KEY_TOUCHPAD_SENSITIVITY, newConfig.touchpadSensitivity.coerceIn(0.6f, 3.5f))
             .apply()
         _config.value = loadConfig()
     }
@@ -131,7 +137,9 @@ class SettingsRepository(context: Context) {
         private const val KEY_LAPTOP_IP = "laptop_ip"
         private const val KEY_COMPANION_PORT = "companion_port"
         private const val KEY_PAIRING_SECRET = "pairing_secret"
+        private const val KEY_WINDOWS_USERNAME = "windows_username"
         private const val KEY_WINDOWS_PASSWORD = "windows_password"
         private const val KEY_REQUIRE_BIOMETRIC = "require_biometric"
+        private const val KEY_TOUCHPAD_SENSITIVITY = "touchpad_sensitivity"
     }
 }

@@ -25,11 +25,13 @@ data class LaptopKeyUiState(
     val lockState: LaptopLockState = LaptopLockState.LOCKED,
     val isBusy: Boolean = false,
     val statusDetail: String = "",
+    val detectedUsername: String = "",
     val bannerMessage: String? = null,
     val bannerIsError: Boolean = false,
     val bannerNeedsSettings: Boolean = false,
     val showSettings: Boolean = false,
-    val showKeyboard: Boolean = false,
+    val showRemote: Boolean = false,
+    val remoteKeyboardOpen: Boolean = false,
     val lastLatencyMs: Long? = null
 )
 
@@ -62,12 +64,23 @@ class LaptopKeyViewModel(application: Application) : AndroidViewModel(applicatio
         refreshStatus(silent = true)
     }
 
-    fun openKeyboard() {
-        _uiState.update { it.copy(showKeyboard = true) }
+    fun openMouseRemote() {
+        _uiState.update { it.copy(showRemote = true, remoteKeyboardOpen = false) }
+        refreshStatus(silent = true)
     }
 
-    fun closeKeyboard() {
-        _uiState.update { it.copy(showKeyboard = false) }
+    fun openKeyboardRemote() {
+        _uiState.update { it.copy(showRemote = true, remoteKeyboardOpen = true) }
+        refreshStatus(silent = true)
+    }
+
+    fun toggleRemoteKeyboard() {
+        _uiState.update { it.copy(remoteKeyboardOpen = !it.remoteKeyboardOpen) }
+    }
+
+    fun closeRemote() {
+        _uiState.update { it.copy(showRemote = false) }
+        refreshStatus(silent = true)
     }
 
     fun dismissBanner() {
@@ -104,6 +117,7 @@ class LaptopKeyViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     lockState = status.lockState,
                     statusDetail = status.detail,
+                    detectedUsername = status.username.ifBlank { it.detectedUsername },
                     lastLatencyMs = if (status.lockState != LaptopLockState.OFFLINE) status.latencyMs else null
                 )
             }
@@ -159,6 +173,7 @@ class LaptopKeyViewModel(application: Application) : AndroidViewModel(applicatio
                         it.copy(
                             lockState = status.lockState,
                             statusDetail = status.detail,
+                            detectedUsername = status.username.ifBlank { it.detectedUsername },
                             lastLatencyMs = status.latencyMs
                         )
                     }
@@ -206,6 +221,7 @@ class LaptopKeyViewModel(application: Application) : AndroidViewModel(applicatio
                 ip = cfg.laptopIp,
                 port = cfg.companionPort,
                 secret = cfg.pairingSecret,
+                windowsUsername = cfg.windowsUsername,
                 windowsPassword = cfg.windowsPassword
             )
             _uiState.update { it.copy(isBusy = false) }
@@ -217,6 +233,42 @@ class LaptopKeyViewModel(application: Application) : AndroidViewModel(applicatio
                     showBanner(result.message, isError = false)
                 }
                 is CompanionResult.Error -> {
+                    if (result.lockState != null) {
+                        _uiState.update { it.copy(lockState = result.lockState) }
+                    }
+                    showBanner(result.message, isError = true)
+                }
+            }
+        }
+    }
+
+    fun unlockWithTypedPassword(password: String) {
+        val cfg = repository.config.value
+        if (cfg.laptopIp.isBlank()) {
+            showBanner("Set Laptop IP in Settings first.", isError = true, needsSettings = true)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val result = CompanionClient.sendUnlock(
+                ip = cfg.laptopIp,
+                port = cfg.companionPort,
+                secret = cfg.pairingSecret,
+                windowsUsername = cfg.windowsUsername,
+                windowsPassword = password
+            )
+            _uiState.update { it.copy(isBusy = false) }
+            when (result) {
+                is CompanionResult.Ok -> {
+                    _uiState.update {
+                        it.copy(lockState = result.lockState ?: LaptopLockState.UNLOCKED)
+                    }
+                    showBanner(result.message, isError = false)
+                }
+                is CompanionResult.Error -> {
+                    if (result.lockState != null) {
+                        _uiState.update { it.copy(lockState = result.lockState) }
+                    }
                     showBanner(result.message, isError = true)
                 }
             }
@@ -232,7 +284,7 @@ class LaptopKeyViewModel(application: Application) : AndroidViewModel(applicatio
         }
         viewModelScope.launch {
             when (val res = CompanionClient.sendText(cfg.laptopIp, cfg.companionPort, cfg.pairingSecret, text)) {
-                is CompanionResult.Ok -> showBanner(res.message, isError = false)
+                is CompanionResult.Ok -> Unit
                 is CompanionResult.Error -> showBanner(res.message, isError = true)
             }
         }
@@ -250,8 +302,40 @@ class LaptopKeyViewModel(application: Application) : AndroidViewModel(applicatio
                     if (res.lockState != null) {
                         _uiState.update { it.copy(lockState = res.lockState) }
                     }
-                    showBanner(res.message, isError = false)
+                    if (keyCode == "LOCK" || keyCode == "SLEEP") {
+                        showBanner(res.message, isError = false)
+                    }
                 }
+                is CompanionResult.Error -> showBanner(res.message, isError = true)
+            }
+        }
+    }
+
+    fun moveMouse(dx: Int, dy: Int) {
+        val cfg = repository.config.value
+        if (cfg.laptopIp.isBlank() || (dx == 0 && dy == 0)) return
+        viewModelScope.launch {
+            CompanionClient.sendMouseMoveUdp(cfg.laptopIp, cfg.companionPort, cfg.pairingSecret, dx, dy)
+        }
+    }
+
+    fun scrollMouse(dy: Int) {
+        val cfg = repository.config.value
+        if (cfg.laptopIp.isBlank() || dy == 0) return
+        viewModelScope.launch {
+            CompanionClient.sendMouseScrollUdp(cfg.laptopIp, cfg.companionPort, cfg.pairingSecret, dy)
+        }
+    }
+
+    fun clickMouse(button: String, doubleClick: Boolean = false) {
+        val cfg = repository.config.value
+        if (cfg.laptopIp.isBlank()) {
+            showBanner("Set Laptop IP in Settings to use Mouse.", isError = true, needsSettings = true)
+            return
+        }
+        viewModelScope.launch {
+            when (val res = CompanionClient.sendMouseClick(cfg.laptopIp, cfg.companionPort, cfg.pairingSecret, button, doubleClick)) {
+                is CompanionResult.Ok -> Unit
                 is CompanionResult.Error -> showBanner(res.message, isError = true)
             }
         }

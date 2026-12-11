@@ -22,6 +22,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -29,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -52,6 +55,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun SettingsScreen(
     config: LaptopConfig,
+    detectedUsername: String = "",
     onGenerateSecret: () -> String,
     onTestConnection: suspend (LaptopConfig) -> String,
     onSave: (LaptopConfig) -> Unit,
@@ -64,8 +68,10 @@ fun SettingsScreen(
     var laptopIp by remember(config) { mutableStateOf(config.laptopIp) }
     var portText by remember(config) { mutableStateOf(config.companionPort.toString()) }
     var pairingSecret by remember(config) { mutableStateOf(config.pairingSecret) }
+    var windowsUsername by remember(config) { mutableStateOf(config.windowsUsername) }
     var windowsPassword by remember(config) { mutableStateOf(config.windowsPassword) }
     var requireBiometric by remember(config) { mutableStateOf(config.requireBiometric) }
+    var touchpadSensitivity by remember(config) { mutableFloatStateOf(config.touchpadSensitivity) }
     var showPassword by remember { mutableStateOf(false) }
     var testStatus by remember { mutableStateOf<String?>(null) }
     var isTesting by remember { mutableStateOf(false) }
@@ -81,8 +87,10 @@ fun SettingsScreen(
         laptopIp = laptopIp,
         companionPort = portText.toIntOrNull()?.coerceIn(1, 65535) ?: 8765,
         pairingSecret = pairingSecret,
+        windowsUsername = windowsUsername,
         windowsPassword = windowsPassword,
-        requireBiometric = requireBiometric
+        requireBiometric = requireBiometric,
+        touchpadSensitivity = touchpadSensitivity
     )
 
     Box(
@@ -149,7 +157,7 @@ fun SettingsScreen(
                 )
             }
 
-            SectionCard(title = "Windows Companion Connection") {
+            SectionCard(title = "Windows Companion & Win+L Unlock") {
                 StyledField(
                     label = "Laptop Local IP",
                     value = laptopIp,
@@ -198,10 +206,17 @@ fun SettingsScreen(
                 }
 
                 StyledField(
-                    label = "Windows PIN / Password (Stored in Keystore)",
+                    label = "Windows Username (Optional)",
+                    value = windowsUsername,
+                    onValueChange = { windowsUsername = it },
+                    placeholder = detectedUsername.ifBlank { "Auto-detects logged-in Windows user" }
+                )
+
+                StyledField(
+                    label = "Windows Account Password (for Fingerprint Unlock)",
                     value = windowsPassword,
                     onValueChange = { windowsPassword = it },
-                    placeholder = "Optional • Encrypted on device",
+                    placeholder = "Use Account Password (not PIN) • Encrypted",
                     isPassword = !showPassword,
                     trailingActionLabel = if (showPassword) "Hide" else "Show",
                     onTrailingAction = { showPassword = !showPassword }
@@ -265,11 +280,35 @@ fun SettingsScreen(
                 }
             }
 
+            SectionCard(title = "Mouse Touchpad") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Cursor Speed", color = LaptopKeyColors.TextPrimary, fontSize = 14.sp)
+                    Text(
+                        text = "${"%.1f".format(touchpadSensitivity)}x",
+                        color = LaptopKeyColors.PowerBorder,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Slider(
+                    value = touchpadSensitivity,
+                    onValueChange = { touchpadSensitivity = it },
+                    valueRange = 0.6f..3.5f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = LaptopKeyColors.KeyboardBorder,
+                        activeTrackColor = LaptopKeyColors.UnlockTop
+                    )
+                )
+            }
+
             SectionCard(title = "Quick Setup Guide") {
                 Text(
-                    text = "1. On Windows, run windows-companion/setup-windows.ps1 as Administrator to enable Wake-on-LAN, open port 8765, and print your MAC & IP.\n" +
-                        "2. Start LaptopKeyAgent.exe (or python laptop_key_agent.py) with the same Pairing Secret.\n" +
-                        "3. Keep phone & laptop on the same Wi-Fi (or Ethernet + Wi-Fi router) for Power On, Fingerprint Unlock & Keyboard.",
+                    text = "1. On Windows, run setup-windows.ps1 as Administrator to install LaptopKeyCredProvider.dll (for Win+L unlock), enable Wake-on-LAN, and open TCP/UDP port 8765.\n" +
+                        "2. Start LaptopKeyAgent.exe and enter your MAC, Laptop IP, Pairing Secret, and Windows Account Password here.\n" +
+                        "3. Unlock with Fingerprint or open Mouse & Keyboard to swipe cursor, click, and type your password to unlock!",
                     color = LaptopKeyColors.TextSecondary,
                     fontSize = 13.sp,
                     lineHeight = 19.sp
