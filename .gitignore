@@ -1,0 +1,16 @@
+*.iml
+.gradle/
+local.properties
+.idea/
+.DS_Store
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+windows-companion/config.json
+windows-companion/dist/
+windows-companion/build/
+windows-companion/*.spec
+__pycache__/
+*.pyc

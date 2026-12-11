@@ -1,0 +1,113 @@
+name: Build Laptop Key APK & Windows Companion
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build Debug & Release APKs
+        run: gradle assembleDebug assembleRelease --no-daemon
+
+      - name: Rename APK outputs
+        run: |
+          mkdir -p release-apks
+          cp app/build/outputs/apk/debug/app-debug.apk release-apks/LaptopKey-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk release-apks/LaptopKey-release.apk
+          ls -lh release-apks
+
+      - name: Upload Android APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LaptopKey-Android-APKs
+          path: release-apks/*.apk
+
+  build-windows:
+    name: Build Windows Companion EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build LaptopKeyAgent.exe
+        shell: pwsh
+        run: |
+          pyinstaller --onefile --name LaptopKeyAgent windows-companion/laptop_key_agent.py
+          New-Item -ItemType Directory -Force -Path release-win | Out-Null
+          Copy-Item dist/LaptopKeyAgent.exe release-win/LaptopKeyAgent.exe
+          Copy-Item windows-companion/setup-windows.ps1 release-win/setup-windows.ps1
+          Copy-Item windows-companion/README.md release-win/README.md
+          Compress-Archive -Path release-win/* -DestinationPath LaptopKey-Windows-Companion.zip -Force
+
+      - name: Upload Windows Companion Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LaptopKey-Windows-Companion
+          path: |
+            release-win/LaptopKeyAgent.exe
+            LaptopKey-Windows-Companion.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ build-android, build-windows ]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Android APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: LaptopKey-Android-APKs
+          path: dist-release
+
+      - name: Download Windows Companion
+        uses: actions/download-artifact@v4
+        with:
+          name: LaptopKey-Windows-Companion
+          path: dist-release
+
+      - name: Create or Update Release v1.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh dist-release
+          if gh release view v1.0.0 >/dev/null 2>&1; then
+            gh release upload v1.0.0 dist-release/* --clobber
+          else
+            gh release create v1.0.0 dist-release/* \
+              --title "Laptop Key v1.0.0" \
+              --notes "Automated GitHub Actions build of Laptop Key Android APK (debug & release) and Windows Companion (LaptopKeyAgent.exe + setup-windows.ps1)."
+          fi
